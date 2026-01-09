@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="no">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pitch-Spillet: Do-Re-Mi</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #2c3e50;
+            color: white;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            margin: 0;
+            padding: 20px;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        h1 { margin-bottom: 10px; }
+
+        #controls {
+            background: rgba(0, 0, 0, 0.3);
+            padding: 15px;
+            border-radius: 10px;
+            margin-bottom: 20px;
+            display: flex;
+            gap: 20px;
+            align-items: center;
+            flex-wrap: wrap;
+            justify-content: center;
+        }
+
+        label { margin-right: 5px; font-size: 0.9em; }
+        input, select {
+            padding: 5px;
+            border-radius: 5px;
+            border: none;
+            margin-right: 15px;
+        }
+
+        button {
+            padding: 10px 20px;
+            background-color: #27ae60;
+            color: white;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 1em;
+            font-weight: bold;
+            transition: background 0.2s;
+        }
+
+        button:hover { background-color: #2ecc71; }
+        button:disabled { background-color: #95a5a6; cursor: not-allowed; }
+
+        #game-container {
+            position: relative;
+            box-shadow: 0 0 20px rgba(0,0,0,0.5);
+            border: 4px solid #34495e;
+            border-radius: 4px;
+            background: #ecf0f1;
+        }
+
+        canvas { display: block; }
+
+        #overlay {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            background: rgba(0,0,0,0.7);
+            color: white;
+            font-size: 2em;
+            display: none;
+            flex-direction: column;
+            text-align: center;
+        }
+        
+        #status-text { margin-bottom: 20px; }
+
+        .note-indicator {
+            position: absolute;
+            left: 10px;
+            top: 50%;
+            transform: translateY(-50%);
+            width: 30px;
+            height: 80%;
+            background: rgba(0,0,0,0.1);
+            border-radius: 15px;
+            border: 2px solid #bdc3c7;
+        }
+
+        .pitch-marker {
+            position: absolute;
+            left: 0;
+            width: 100%;
+            height: 4px;
+            background: red;
+            transition: bottom 0.1s linear;
+        }
+        
+        .target-marker {
+            position: absolute;
+            left: 0;
+            width: 100%;
+            height: 20px; /* Tolerance zone */
+            background: rgba(46, 204, 113, 0.5);
+            border-top: 1px solid green;
+            border-bottom: 1px solid green;
+        }
+
+    </style>
+</head>
+<body>
+
+    <h1>🎵 Pitch-Spillet: Syng deg gjennom skalaen!</h1>
+
+    <div id="controls">
+        <div>
+            <label for="octave">Start Oktav (C):</label>
+            <input type="number" id="octave" value="3" min="1" max="6" style="width: 50px;">
+        </div>
+        <div>
+            <label for="speed">Hastighet:</label>
+            <input type="range" id="speed" min="1" max="5" value="2">
+        </div>
+        <button id="startBtn">Start Spill / Mikrofon</button>
+        <button id="resetBtn" disabled>Prøv igjen</button>
+    </div>
+
+    <div id="game-container">
+        <canvas id="gameCanvas" width="800" height="400"></canvas>
+        <div id="overlay">
+            <div id="status-text">Klar til å synge?</div>
+            <button id="restartOverlayBtn">Start på nytt</button>
+        </div>
+    </div>
+
+    <script>
+        // --- KONFIGURASJON ---
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const startBtn = document.getElementById('startBtn');
+        const resetBtn = document.getElementById('resetBtn');
+        const restartOverlayBtn = document.getElementById('restartOverlayBtn');
+        const overlay = document.getElementById('overlay');
+        const statusText = document.getElementById('status-text');
+        const octaveInput = document.getElementById('octave');
+        const speedInput = document.getElementById('speed');
+
+        // Musikkteori (Solfa skala intervaller i halvtoner fra C)
+        // Do, Re, Mi, Fa, Sol, La, Ti, Do
+        const scaleIntervals = [0, 2, 4, 5, 7, 9, 11, 12];
+        const solfaNames = ["Do", "Re", "Mi", "Fa", "Sol", "La", "Ti", "Do"];
+        
+        let audioContext;
+        let analyser;
+        let mediaStreamSource;
+        let bufferLength;
+        let dataArray;
+        
+        // Spilltilstand
+        let isPlaying = false;
+        let gameSpeed = 2;
+        let baseFreq = 130.81; // C3 default
+        let playerY = canvas.height / 2;
+        let targetY = canvas.height / 2; // Hvor ballen bør være for neste hinder
+        let obstacles = [];
+        let score = 0;
+        let currentPitchFreq = 0;
+        let frameId;
+        
+        // Utjevning av bevegelse
+        let smoothedPitchY = canvas.height - 20;
+
+        // --- AUDIO ENGINE (Autokorrelasjon) ---
+        async function initAudio() {
+            if (audioContext) return;
+            
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                analyser = audioContext.createAnalyser();
+                analyser.fftSize = 2048;
+                mediaStreamSource = audioContext.createMediaStreamSource(stream);
+                mediaStreamSource.connect(analyser);
+                
+                bufferLength = analyser.fftSize;
+                dataArray = new Float32Array(bufferLength);
+                
+                startGame();
+            } catch (err) {
+                alert("Kunne ikke få tilgang til mikrofonen. Sjekk tillatelser.");
+                console.error(err);
+            }
+        }
+
+        function autoCorrelate(buf, sampleRate) {
+            let size = buf.length;
+            let rms = 0;
+            
+            // 1. Sjekk volum (RMS)
+            for (let i = 0; i < size; i++) {
+                let val = buf[i];
+                rms += val * val;
+            }
+            rms = Math.sqrt(rms / size);
+            if (rms < 0.01) return -1; // For lav lyd / stillhet
+
+            // 2. Autokorrelasjon
+            let r1 = 0, r2 = size - 1, thres = 0.2;
+            for (let i = 0; i < size / 2; i++) {
+                if (Math.abs(buf[i]) < thres) { r1 = i; break; }
+            }
+            for (let i = 1; i < size / 2; i++) {
+                if (Math.abs(buf[size - i]) < thres) { r2 = size - i; break; }
+            }
+
+            buf = buf.slice(r1, r2);
+            size = buf.length;
+
+            let c = new Array(size).fill(0);
+            for (let i = 0; i < size; i++) {
+                for (let j = 0; j < size - i; j++) {
+                    c[i] = c[i] + buf[j] * buf[j + i];
+                }
+            }
+
+            let d = 0; while (c[d] > c[d + 1]) d++;
+            let maxval = -1, maxpos = -1;
+            for (let i = d; i < size; i++) {
+                if (c[i] > maxval) {
+                    maxval = c[i];
+                    maxpos = i;
+                }
+            }
+            let T0 = maxpos;
+
+            // Parabolsk interpolering for bedre presisjon
+            let x1 = c[T0 - 1], x2 = c[T0], x3 = c[T0 + 1];
+            let a = (x1 + x3 - 2 * x2) / 2;
+            let b = (x3 - x1) / 2;
+            if (a) T0 = T0 - b / (2 * a);
+
+            return sampleRate / T0;
+        }
+
+        function frequencyToSemitones(freq, baseFreq) {
+            // Returnerer antall halvtoner over basefrekvensen
+            if (freq <= 0) return -999;
+            return 12 * Math.log2(freq / baseFreq);
+        }
+
+        // --- SPILL LOGIKK ---
+
+        function setupLevel() {
+            // Beregn basefrekvens ut fra valgt oktav
+            // C3 = 130.81 Hz, C4 = 261.63 Hz
+            // Formel: 440 * 2^((midi-69)/12). C3 er midi 48. C4 er midi 60.
+            const octave = parseInt(octaveInput.value);
+            // Midi note for C i valgt oktav: (octave + 1) * 12
+            const baseMidi = (octave + 1) * 12; 
+            baseFreq = 440 * Math.pow(2, (baseMidi - 69) / 12);
+
+            obstacles = [];
+            // Lag 8 hindre basert på skalaen
+            // Plasser dem med jevnt mellomrom bortover
+            let startX = 800; // Start utenfor skjermen
+            const spacing = 400; // Piksler mellom hvert hinder
+
+            for (let i = 0; i < scaleIntervals.length; i++) {
+                let semitones = scaleIntervals[i];
+                // Høyde 0 = bunn av skjermen, 13 (oktav+1) = topp av skjermen
+                // Vi bruker 15 halvtoner som "range" for canvaset for å ha litt luft over høy C
+                let range = 15; 
+                
+                // Beregn Y-posisjon for "sweet spot"
+                // Canvas y: 0 er topp, height er bunn.
+                // Vi vil at lav tone (semitones=0) skal være lavt nede (stor Y), men ikke helt i bunn.
+                // La oss si C (0) er på 85% av høyden, og C (12) er på 15%.
+                
+                let normHeight = semitones / range; // 0.0 til ~0.8
+                let centerY = canvas.height - (50 + (canvas.height - 100) * (semitones / 13));
+
+                obstacles.push({
+                    x: startX + (i * spacing),
+                    width: 40,
+                    gapCenterY: centerY,
+                    gapHeight: 80, // Hvor stor åpningen er (vanskelighetsgrad)
+                    semitones: semitones,
+                    label: solfaNames[i],
+                    passed: false
+                });
+            }
+        }
+
+        function startGame() {
+            gameSpeed = parseInt(speedInput.value);
+            setupLevel();
+            score = 0;
+            isPlaying = true;
+            overlay.style.display = 'none';
+            resetBtn.disabled = false;
+            startBtn.disabled = true;
+            startBtn.innerText = "Spillet kjører...";
+            
+            if (audioContext && audioContext.state === 'suspended') {
+                audioContext.resume();
+            }
+
+            loop();
+        }
+
+        function gameOver(won) {
+            isPlaying = false;
+            overlay.style.display = 'flex';
+            if (won) {
+                statusText.innerHTML = "Gratulerer! <br> Du klarte hele skalaen! 🎵";
+                statusText.style.color = "#2ecc71";
+            } else {
+                statusText.innerHTML = "Bom! <br> Prøv å treffe tonen nøyaktig.";
+                statusText.style.color = "#e74c3c";
+            }
+            startBtn.disabled = false;
+            startBtn.innerText = "Start Spill";
+            cancelAnimationFrame(frameId);
+        }
+
+        function loop() {
+            if (!isPlaying) return;
+
+            frameId = requestAnimationFrame(loop);
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // 1. Analyser lyd
+            analyser.getFloatTimeDomainData(dataArray);
+            let freq = autoCorrelate(dataArray, audioContext.sampleRate);
+            
+            // 2. Beregn spillerens posisjon
+            // Vi mapper input frekvens til skjermhøyde
+            let targetPlayerY = canvas.height - 20; // Default bunn
+            
+            if (freq !== -1) {
+                currentPitchFreq = freq;
+                let semitones = frequencyToSemitones(freq, baseFreq);
+                // Clamp semitones for display logic (-2 to 15)
+                // Samme mapping som obstacles:
+                // y = canvas.height - (50 + (canvas.height - 100) * (semitones / 13))
+                targetPlayerY = canvas.height - (50 + (canvas.height - 100) * (semitones / 13));
+            } else {
+                // Hvis ingen lyd, fall sakte ned
+                targetPlayerY = canvas.height - 20; 
+            }
+
+            // Lerp (Linear Interpolation) for jevn bevegelse
+            smoothedPitchY += (targetPlayerY - smoothedPitchY) * 0.1;
+
+            // Tegn bakgrunnslinjer (hjelpelinjer for notene)
+            ctx.strokeStyle = "rgba(255,255,255,0.05)";
+            ctx.lineWidth = 1;
+            for(let i=0; i<=12; i++) {
+                if([0,2,4,5,7,9,11,12].includes(i)){
+                     let y = canvas.height - (50 + (canvas.height - 100) * (i / 13));
+                     ctx.beginPath();
+                     ctx.moveTo(0, y);
+                     ctx.lineTo(canvas.width, y);
+                     ctx.stroke();
+                }
+            }
+
+            // 3. Tegn og flytt hindre
+            let allPassed = true;
+            
+            // Finn nærmeste hinder foran oss for å vise "Target"
+            let nextObstacle = obstacles.find(o => o.x > 80 - o.width && !o.passed);
+            
+            if (nextObstacle) {
+                 // Tegn en indikator på venstre side som viser hvor vi SKAL
+                 ctx.fillStyle = "rgba(46, 204, 113, 0.2)";
+                 ctx.fillRect(0, nextObstacle.gapCenterY - nextObstacle.gapHeight/2, 20, nextObstacle.gapHeight);
+                 
+                 // Tegn en liten pil eller tekst
+                 ctx.fillStyle = "#bdc3c7";
+                 ctx.font = "12px Arial";
+                 ctx.fillText(nextObstacle.label, 25, nextObstacle.gapCenterY + 4);
+            }
+
+            obstacles.forEach(obs => {
+                obs.x -= gameSpeed;
+
+                // Tegn hinder (Veggene)
+                ctx.fillStyle = "#e74c3c"; // Rød farge for veggene
+                
+                // Øvre del
+                let topH = obs.gapCenterY - (obs.gapHeight / 2);
+                ctx.fillRect(obs.x, 0, obs.width, topH);
+                
+                // Nedre del
+                let bottomY = obs.gapCenterY + (obs.gapHeight / 2);
+                let bottomH = canvas.height - bottomY;
+                ctx.fillRect(obs.x, bottomY, obs.width, bottomH);
+
+                // Tegn Porten (Sweet spot visualisering)
+                ctx.fillStyle = "rgba(46, 204, 113, 0.3)"; // Grønn tint
+                ctx.fillRect(obs.x, topH, obs.width, obs.gapHeight);
+
+                // Tekstmerke (Do, Re, Mi...)
+                ctx.fillStyle = "white";
+                ctx.font = "bold 16px Arial";
+                ctx.fillText(obs.label, obs.x + 5, topH - 10);
+
+                // Kollisjonssjekk
+                // Spiller er på x=100 (fast horisontalt)
+                let playerX = 100;
+                let playerRadius = 10;
+
+                // Sjekk om ballen er innenfor hinderets x-område
+                if (playerX + playerRadius > obs.x && playerX - playerRadius < obs.x + obs.width) {
+                    // Sjekk høyde (Må være innenfor gapet)
+                    if (smoothedPitchY - playerRadius < topH || smoothedPitchY + playerRadius > bottomY) {
+                        // Kollisjon!
+                        gameOver(false);
+                    }
+                }
+
+                if (obs.x + obs.width < playerX && !obs.passed) {
+                    obs.passed = true;
+                    score++;
+                }
+
+                if (!obs.passed) allPassed = false;
+            });
+
+            // 4. Tegn Spiller (Ballen)
+            ctx.beginPath();
+            ctx.arc(100, smoothedPitchY, 10, 0, Math.PI * 2);
+            let colorIntensity = Math.min(1, Math.max(0, 1 - Math.abs(targetPlayerY - smoothedPitchY)/50)); 
+            // Ballen lyser sterkere når den er stabil
+            ctx.fillStyle = `rgba(52, 152, 219, ${0.5 + 0.5*colorIntensity})`; 
+            ctx.fill();
+            ctx.strokeStyle = "white";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            // Tegn en "hale" for å se tone-historikk (opsjonell, men fin)
+            // For enkelhets skyld dropper vi hale i denne versjonen for å holde koden ren.
+
+            // Sjekk seier
+            // Sjekk om siste hinder har gått ut av skjermen til venstre
+            let lastObs = obstacles[obstacles.length-1];
+            if (lastObs.x + lastObs.width < 0) {
+                gameOver(true);
+            }
+        }
+
+        // --- EVENTS ---
+        startBtn.addEventListener('click', initAudio);
+        
+        resetBtn.addEventListener('click', () => {
+            if (audioContext) startGame();
+        });
+
+        restartOverlayBtn.addEventListener('click', () => {
+            if (audioContext) startGame();
+        });
+
+        // Oppdater innstillinger dynamisk hvis mulig
+        speedInput.addEventListener('input', () => {
+            gameSpeed = parseInt(speedInput.value);
+        });
+
+    </script>
+</body>
+</html>
